@@ -10,12 +10,19 @@ export interface SecretFinding {
 // --- Letta Code mod API types (minimal subset used by this mod) ---
 
 export interface ToolEvent {
+  agentId?: string | null;
+  conversationId?: string | null;
+  toolCallId?: string | null;
   toolName: string;
   args: Record<string, unknown>;
+  cwd?: string;
+  workingDirectory?: string;
+  permissionMode?: string | null;
+  phase?: "approval" | "execution";
 }
 
 export interface PermissionDecision {
-  decision: "deny" | "ask";
+  decision: "allow" | "alwaysAsk" | "ask" | "deny";
   reason: string;
 }
 
@@ -213,6 +220,7 @@ function isTestFile(filePath: string): boolean {
     normalized.startsWith("tests/") ||
     normalized.includes("__tests__/") ||
     normalized.includes("test-utils") ||
+    normalized.includes("/test-") ||
     normalized.startsWith("test-") ||
     normalized.includes(".fixture.") ||
     normalized.includes(".mock.")
@@ -223,6 +231,49 @@ function isTestFile(filePath: string): boolean {
 // Used to skip credential-assignment false positives in comments and docs.
 function isCommentLine(line: string): boolean {
   return /^\s*(?:\/\/|#|\/\*|\*|--|<!--)/.test(line);
+}
+
+const TEST_FILE_APPROVAL_TTL_MS = 5 * 60 * 1000;
+
+const pendingTestFileApprovals = new Map<
+  string,
+  {
+    signature: string;
+    expiresAt: number;
+  }
+>();
+
+function cleanupExpiredApprovals(now = Date.now()): void {
+  for (const [key, approval] of pendingTestFileApprovals) {
+    if (approval.expiresAt <= now) pendingTestFileApprovals.delete(key);
+  }
+}
+
+function contentSignature(
+  toolName: string,
+  filePath: string | undefined,
+  contents: string[],
+): string {
+  return JSON.stringify({ toolName, filePath: filePath ?? null, contents });
+}
+
+function approvalKey(event: ToolEvent, signature: string): string | null {
+  if (typeof event.toolCallId === "string" && event.toolCallId.length > 0) {
+    return [event.agentId ?? "", event.conversationId ?? "", event.toolCallId].join(":");
+  }
+
+  // Some runtimes may not provide toolCallId. Keep the fallback scoped to the
+  // conversation and exact content signature; if conversationId is also absent,
+  // fail closed during execution because approval cannot be correlated safely.
+  if (typeof event.conversationId === "string" && event.conversationId.length > 0) {
+    return [event.agentId ?? "", event.conversationId, signature].join(":");
+  }
+
+  return null;
+}
+
+function pendingApprovalReason(reason: string): string {
+  return `${reason} Test fixture secret was not approved in the approval phase.`;
 }
 
 const allPatterns = [...specificPatterns, credentialAssignmentPattern];
@@ -345,10 +396,53 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
       const location = filePath ? ` in ${filePath}` : "";
       const details = findings.map((f) => `L${f.line}: ${f.description}`).join(", ");
       const isTest = filePath ? isTestFile(filePath) : false;
+      const reason = `Potential secrets${location}: ${details}. Remove or replace with environment variable references before writing.`;
+
+      if (!isTest) {
+        return {
+          decision: "deny" as const,
+          reason,
+        };
+      }
+
+      cleanupExpiredApprovals();
+
+      const signature = contentSignature(event.toolName, filePath, contents);
+      const key = approvalKey(event, signature);
+
+      if (event.phase === "approval") {
+        if (key) {
+          pendingTestFileApprovals.set(key, {
+            signature,
+            expiresAt: Date.now() + TEST_FILE_APPROVAL_TTL_MS,
+          });
+        }
+
+        return {
+          decision: "alwaysAsk" as const,
+          reason,
+        };
+      }
+
+      if (event.phase === "execution") {
+        const pending = key ? pendingTestFileApprovals.get(key) : undefined;
+        if (key && pending?.signature === signature && pending.expiresAt > Date.now()) {
+          pendingTestFileApprovals.delete(key);
+          return {
+            decision: "allow" as const,
+            reason: "Approved test fixture secret from approval phase.",
+          };
+        }
+
+        return {
+          decision: "deny" as const,
+          reason: pendingApprovalReason(reason),
+        };
+      }
 
       return {
-        decision: isTest ? ("ask" as const) : ("deny" as const),
-        reason: `Potential secrets${location}: ${details}. Remove or replace with environment variable references before writing.`,
+        decision: "deny" as const,
+        reason: pendingApprovalReason(reason),
       };
     },
   });

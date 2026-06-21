@@ -1,4 +1,4 @@
-# secrets-scanning
+# letta-secrets-scanning-mod
 
 A Letta Code mod that blocks Write, Edit, and MultiEdit tool calls when the content being written contains detected secrets — API keys, tokens, private keys, credential assignments, and .env-style values.
 
@@ -13,7 +13,7 @@ The mod registers a **permission overlay** with Letta Code. Before any Write, Ed
 If a secret is detected, the tool call is either **denied** or **escalated to the user** depending on the file path:
 
 - **Non-test files** — the tool call is **denied** with a message identifying the pattern type, line number, and file path
-- **Test files** (paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*`) — the tool call is **escalated to the user** with an `"ask"` decision, so the user can approve the write if the secrets are fake test fixtures
+- **Test files** (paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*`) — the tool call is **escalated to the user** with an `"alwaysAsk"` decision during approval, so the user can approve the write if the secrets are fake test fixtures. During execution, the mod only allows the exact same approved tool call/content; modified or unapproved execution attempts are denied.
 
 ```
 Potential secrets in /src/config.ts: L1: AWS access key ID (AKIA*/ASIA*). Remove or replace with environment variable references before writing.
@@ -51,7 +51,8 @@ Potential secrets in /src/config.ts: L1: AWS access key ID (AKIA*/ASIA*). Remove
 
 ### False-positive reduction
 
-- **Test files escalated, not skipped** — paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*` are still scanned but return an `"ask"` decision (user approves) instead of `"deny"`, so legitimate test fixtures with fake secrets can be written
+- **Test files escalated, not skipped** — paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*` are still scanned but return an `"alwaysAsk"` decision during approval instead of `"deny"`, so legitimate test fixtures with fake secrets can be written after explicit approval
+- **Phase-aware approval handoff** — Letta Code permission overlays run once during approval and again immediately before execution. The mod records an approval-phase signature for test-file secrets and only returns `"allow"` during execution when the same tool call/content reaches execution.
 - **Comment-line skip** — lines starting with `//`, `#`, `*`, `--`, `/*`, `<!--` are not flagged for credential-assignment (but specific patterns like AWS keys are still detected in comments)
 - **Placeholder allowlist** — `YOUR_API_KEY`, `EXAMPLE_TOKEN`, `PLACEHOLDER`, `CHANGEME`, `REPLACE_*` are not flagged
 - **Code reference detection** — values like `process.env.ACCESS_TOKEN`, `config.OPENAI_API_KEY`, `os.Getenv("KEY")` are not flagged
@@ -93,15 +94,23 @@ This is a limitation of the desktop app's mod loading, not a limitation of this 
 ## Testing
 
 ```sh
-npx vitest run
+npm run ci
 ```
 
-112 tests across three files:
+Runs all checks — tests, type checking (`tsc --noEmit`), and linting/formatting (`biome check`). Individual commands are also available:
+
+```sh
+npm test          # vitest run
+npm run typecheck # tsc --noEmit
+npm run check     # biome check (lint + format)
+```
+
+117 tests across three files:
 
 | File | Tests | Coverage |
 |------|-------|----------|
 | `src/scanner.test.ts` | 48 | Example-based pattern detection, false-positive reduction, comment-line skip, code reference detection, edge cases |
-| `src/mod.test.ts` | 18 | Mod wiring — registration, deny/ask decisions, MultiEdit, file path in reason |
+| `src/mod.test.ts` | 23 | Mod wiring — registration, deny/alwaysAsk/allow decisions, phase-aware approval handoff, MultiEdit, file path in reason |
 | `src/pbt.test.ts` | 46 | Property-based — generated secrets detected, placeholders/env var names skipped, invariants (no false positives on clean code, line numbers correct) |
 
 Property-based tests use [fast-check](https://fast-check.dev/) and cover all 20 pattern types with standalone and embedded-in-code generators.

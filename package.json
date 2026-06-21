@@ -7,9 +7,11 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:red": "vitest run -- --expect=fail",
+    "typecheck": "tsc --noEmit",
     "lint": "biome lint",
     "format": "biome format --write",
-    "check": "biome check"
+    "check": "biome check",
+    "ci": "vitest run && tsc --noEmit && biome check"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.0",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import activate, { type LettaModApi, type PermissionOverlay } from "./mod.js";
+import activate, { type LettaModApi, type PermissionOverlay, type ToolEvent } from "./mod.js";
 
 // Test double for the letta object — captures the registered permission overlay.
 function createTestLetta() {
@@ -23,17 +23,24 @@ function createTestLetta() {
   };
 }
 
-function makeEvent(toolName: string, args: Record<string, unknown>) {
+let eventCounter = 0;
+
+function makeEvent(
+  toolName: string,
+  args: Record<string, unknown>,
+  overrides: Partial<ToolEvent> = {},
+): ToolEvent {
   return {
     agentId: null,
-    conversationId: null,
-    toolCallId: null,
+    conversationId: "conversation-1",
+    toolCallId: `tool-call-${eventCounter++}`,
     toolName,
     args,
     cwd: "/test",
     workingDirectory: "/test",
     permissionMode: null,
     phase: "execution" as const,
+    ...overrides,
   };
 }
 
@@ -234,7 +241,132 @@ describe("secrets-scanning mod", () => {
     expect(overlay.check(event)).toBeUndefined();
   });
 
-  it("asks instead of denies for test files with secrets", () => {
+  it("always asks during approval for test files with secrets", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent(
+      "Write",
+      {
+        file_path: "/src/scanner.test.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      },
+      { phase: "approval" },
+    );
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("alwaysAsk");
+    expect(result?.reason).toContain("AWS access key ID");
+  });
+
+  it("always asks for test-* pattern with full path (regression: startsWith bug)", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent(
+      "Write",
+      {
+        file_path: "/tmp/test-secrets.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      },
+      { phase: "approval" },
+    );
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("alwaysAsk");
+    expect(result?.reason).toContain("AWS access key ID");
+  });
+
+  it("allows execution for the same approved test-file secret", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-approved-test-write",
+    };
+
+    const approval = overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    expect(approval?.decision).toBe("alwaysAsk");
+
+    const execution = overlay.check(
+      makeEvent("Write", args, { ...correlation, phase: "execution" }),
+    );
+    expect(execution).toEqual({
+      decision: "allow",
+      reason: "Approved test fixture secret from approval phase.",
+    });
+  });
+
+  it("consumes a test-file approval after one execution", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-consumed-approval",
+    };
+
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    expect(
+      overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }))?.decision,
+    ).toBe("allow");
+
+    const replay = overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+    expect(replay?.decision).toBe("deny");
+    expect(replay?.reason).toContain("not approved in the approval phase");
+  });
+
+  it("denies execution when test-file content differs from approved content", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const correlation = {
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-modified-content",
+    };
+
+    overlay.check(
+      makeEvent(
+        "Write",
+        {
+          file_path: "/src/scanner.test.ts",
+          content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+        },
+        { ...correlation, phase: "approval" },
+      ),
+    );
+
+    const execution = overlay.check(
+      makeEvent(
+        "Write",
+        {
+          file_path: "/src/scanner.test.ts",
+          content: `const key = "ASIAIOSFODNN7EXAMPLE"`,
+        },
+        { ...correlation, phase: "execution" },
+      ),
+    );
+
+    expect(execution?.decision).toBe("deny");
+    expect(execution?.reason).toContain("not approved in the approval phase");
+  });
+
+  it("denies execution when the test-file tool call was not approved", () => {
     const { letta, getOverlay } = createTestLetta();
     activate(letta);
     const overlay = getOverlay();
@@ -245,8 +377,8 @@ describe("secrets-scanning mod", () => {
     });
 
     const result = overlay.check(event);
-    expect(result?.decision).toBe("ask");
-    expect(result?.reason).toContain("AWS access key ID");
+    expect(result?.decision).toBe("deny");
+    expect(result?.reason).toContain("not approved in the approval phase");
   });
 
   it("still denies for non-test files with secrets", () => {
@@ -263,20 +395,49 @@ describe("secrets-scanning mod", () => {
     expect(result?.decision).toBe("deny");
   });
 
-  it("asks for MultiEdit to test files with secrets", () => {
+  it("always asks during approval for MultiEdit to test files with secrets", () => {
     const { letta, getOverlay } = createTestLetta();
     activate(letta);
     const overlay = getOverlay();
 
-    const event = makeEvent("MultiEdit", {
+    const event = makeEvent(
+      "MultiEdit",
+      {
+        file_path: "/src/scanner.test.ts",
+        edits: [
+          { old_string: "const a = 1", new_string: "const a = 2" },
+          { old_string: "const key = old", new_string: `const key = "AKIAIOSFODNN7EXAMPLE"` },
+        ],
+      },
+      { phase: "approval" },
+    );
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("alwaysAsk");
+  });
+
+  it("allows execution for the same approved MultiEdit to a test file", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const args = {
       file_path: "/src/scanner.test.ts",
       edits: [
         { old_string: "const a = 1", new_string: "const a = 2" },
         { old_string: "const key = old", new_string: `const key = "AKIAIOSFODNN7EXAMPLE"` },
       ],
-    });
+    };
+    const correlation = {
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-approved-multiedit",
+    };
 
-    const result = overlay.check(event);
-    expect(result?.decision).toBe("ask");
+    expect(
+      overlay.check(makeEvent("MultiEdit", args, { ...correlation, phase: "approval" }))?.decision,
+    ).toBe("alwaysAsk");
+    expect(
+      overlay.check(makeEvent("MultiEdit", args, { ...correlation, phase: "execution" }))?.decision,
+    ).toBe("allow");
   });
 });
