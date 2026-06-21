@@ -199,4 +199,84 @@ describe("secrets-scanning mod", () => {
     disposer?.();
     expect(getOverlay()).toBeNull();
   });
+
+  it("denies MultiEdit when any edit's new_string contains a secret", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent("MultiEdit", {
+      file_path: "/src/config.ts",
+      edits: [
+        { old_string: "const a = 1", new_string: "const a = 2" },
+        { old_string: "const key = old", new_string: `const key = "AKIAIOSFODNN7EXAMPLE"` },
+      ],
+    });
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("deny");
+    expect(result?.reason).toContain("AWS access key ID");
+  });
+
+  it("returns undefined for MultiEdit with clean edits", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent("MultiEdit", {
+      file_path: "/src/config.ts",
+      edits: [
+        { old_string: "const a = 1", new_string: "const a = 2" },
+        { old_string: "const b = 3", new_string: "const b = 4" },
+      ],
+    });
+
+    expect(overlay.check(event)).toBeUndefined();
+  });
+
+  it("asks instead of denies for test files with secrets", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent("Write", {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    });
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("ask");
+    expect(result?.reason).toContain("AWS access key ID");
+  });
+
+  it("still denies for non-test files with secrets", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent("Write", {
+      file_path: "/src/config.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    });
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("deny");
+  });
+
+  it("asks for MultiEdit to test files with secrets", () => {
+    const { letta, getOverlay } = createTestLetta();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const event = makeEvent("MultiEdit", {
+      file_path: "/src/scanner.test.ts",
+      edits: [
+        { old_string: "const a = 1", new_string: "const a = 2" },
+        { old_string: "const key = old", new_string: `const key = "AKIAIOSFODNN7EXAMPLE"` },
+      ],
+    });
+
+    const result = overlay.check(event);
+    expect(result?.decision).toBe("ask");
+  });
 });

@@ -1,35 +1,39 @@
 # secrets-scanning
 
-A Letta Code mod that blocks Write and Edit tool calls when the content being written contains detected secrets — API keys, tokens, private keys, credential assignments, and .env-style values.
+A Letta Code mod that blocks Write, Edit, and MultiEdit tool calls when the content being written contains detected secrets — API keys, tokens, private keys, credential assignments, and .env-style values.
 
 ## How it works
 
-The mod registers a **permission overlay** with Letta Code. Before any Write or Edit tool call is executed, the overlay scans the content being written:
+The mod registers a **permission overlay** with Letta Code. Before any Write, Edit, or MultiEdit tool call is executed, the overlay scans the content being written:
 
 - **Write** — scans `event.args.content` (the full file content)
 - **Edit** — scans `event.args.new_string` (only the replacement text, not the entire file)
+- **MultiEdit** — scans each `event.args.edits[].new_string` (all replacement texts)
 
-If a secret is detected, the tool call is denied with a message identifying the pattern type, line number, and file path:
+If a secret is detected, the tool call is either **denied** or **escalated to the user** depending on the file path:
+
+- **Non-test files** — the tool call is **denied** with a message identifying the pattern type, line number, and file path
+- **Test files** (paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*`) — the tool call is **escalated to the user** with an `"ask"` decision, so the user can approve the write if the secrets are fake test fixtures
 
 ```
-Potential secrets in /src/config.ts: L1: AWS access key ID (AKIA*). Remove or replace with environment variable references before writing.
+Potential secrets in /src/config.ts: L1: AWS access key ID (AKIA*/ASIA*). Remove or replace with environment variable references before writing.
 ```
 
 ### Patterns
 
-19 patterns across two tiers:
+20 patterns across two tiers:
 
 **Specific patterns** (high-confidence key prefixes and formats):
 
 | Pattern | Description |
 |---------|-------------|
 | Private key (PEM) | `-----BEGIN ... PRIVATE KEY-----` |
-| AWS access key ID | `AKIA` + 16 uppercase alphanumerics |
-| GitHub token | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*` (36 chars) |
+| AWS access key ID | `AKIA` or `ASIA` + 16 uppercase alphanumerics |
+| GitHub token | `ghp_*`, `gho_*`, `ghu_*`, `ghs_*`, `ghr_*` (36+ chars) |
 | GitHub fine-grained PAT | `github_pat_*` (82 chars) |
 | Google API key | `AIza` + 35 chars |
 | Slack token | `xoxb-*`, `xoxp-*`, `xoxa-*`, `xoxr-*`, `xoxs-*` |
-| Stripe secret key | `sk_live_*` (24 chars) |
+| Stripe secret key | `sk_live_*` (24+ chars) |
 | Hugging Face token | `hf_*` (30+ chars) |
 | Letta access token | `at-let-*` (64 hex chars) |
 | Letta refresh token | `rt-let-*` (64 hex chars) |
@@ -40,14 +44,17 @@ Potential secrets in /src/config.ts: L1: AWS access key ID (AKIA*). Remove or re
 | JWT | three base64url segments starting with `eyJ` |
 | Connection string | `postgres://`, `mongodb://`, `redis://`, `mysql://`, `amqp(s)://` with embedded credentials |
 | Netlify token | `nfp_*` (20+ chars) |
-| .env format | `API_KEY=value` (unquoted, start of line) |
+| .env format | `API_KEY=value` or `API_KEY="value"` (quoted or unquoted, start of line) |
+| Authorization header | `Authorization: Bearer <token>` or `Authorization: Basic <creds>` (quoted or unquoted) |
 
-**Generic credential assignment** — catches `password = "..."`, `api_key = "..."`, `secret: "..."`, etc. (8+ char quoted values).
+**Generic credential assignment** — catches `password = "..."`, `api_key = "..."`, `secret: "..."`, `access_token = mysecret`, `authorization: "Bearer-..."`, etc. (8+ char values, quoted or unquoted).
 
 ### False-positive reduction
 
-- **Test files skipped** — paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*` are not scanned
+- **Test files escalated, not skipped** — paths matching `.test.`, `.spec.`, `__tests__/`, `/test/`, `/tests/`, `.fixture.`, `.mock.`, `test-utils`, `test-*` are still scanned but return an `"ask"` decision (user approves) instead of `"deny"`, so legitimate test fixtures with fake secrets can be written
+- **Comment-line skip** — lines starting with `//`, `#`, `*`, `--`, `/*`, `<!--` are not flagged for credential-assignment (but specific patterns like AWS keys are still detected in comments)
 - **Placeholder allowlist** — `YOUR_API_KEY`, `EXAMPLE_TOKEN`, `PLACEHOLDER`, `CHANGEME`, `REPLACE_*` are not flagged
+- **Code reference detection** — values like `process.env.ACCESS_TOKEN`, `config.OPENAI_API_KEY`, `os.Getenv("KEY")` are not flagged
 - **Env var name detection** — values that look like environment variable references (e.g., `api_key = "FIREWORKS_API_KEY"`) are not flagged
 - **HTTP header allowlist** — credential-like values in safe HTTP header context (e.g., `"user-agent": "secret: '...'"`) are not flagged
 - **Deduplication** — if a specific pattern matches on a line, the generic credential-assignment finding is suppressed to avoid double-reporting
@@ -89,12 +96,12 @@ This is a limitation of the desktop app's mod loading, not a limitation of this 
 npx vitest run
 ```
 
-84 tests across three files:
+112 tests across three files:
 
 | File | Tests | Coverage |
 |------|-------|----------|
-| `src/scanner.test.ts` | 25 | Example-based pattern detection, false-positive reduction, edge cases |
-| `src/mod.test.ts` | 13 | Mod wiring — registration, deny/allow decisions, file path in reason |
-| `src/pbt.test.ts` | 46 | Property-based — generated secrets detected, placeholders/env var names skipped, invariants (no false positives on clean code, line numbers correct, test files skipped) |
+| `src/scanner.test.ts` | 48 | Example-based pattern detection, false-positive reduction, comment-line skip, code reference detection, edge cases |
+| `src/mod.test.ts` | 18 | Mod wiring — registration, deny/ask decisions, MultiEdit, file path in reason |
+| `src/pbt.test.ts` | 46 | Property-based — generated secrets detected, placeholders/env var names skipped, invariants (no false positives on clean code, line numbers correct) |
 
-Property-based tests use [fast-check](https://fast-check.dev/) and cover all 19 pattern types with standalone and embedded-in-code generators.
+Property-based tests use [fast-check](https://fast-check.dev/) and cover all 20 pattern types with standalone and embedded-in-code generators.

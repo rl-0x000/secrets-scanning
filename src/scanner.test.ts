@@ -17,8 +17,22 @@ const config = {
     expect(findings[0].line).toBe(3);
   });
 
+  it("detects AWS temporary credentials (ASIA*)", () => {
+    const content = `const token = "ASIAIOSFODNN7EXAMPLE"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("aws-access-key");
+  });
+
   it("detects GitHub tokens", () => {
     const content = `const token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("github-token");
+  });
+
+  it("detects GitHub tokens longer than 36 chars", () => {
+    const content = `const token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234567890";`;
     const findings = scanForSecrets(content);
     expect(findings).toHaveLength(1);
     expect(findings[0].type).toBe("github-token");
@@ -40,6 +54,13 @@ const config = {
 
   it("detects Stripe secret keys", () => {
     const content = `const stripe = "sk_live_1234567890abcdefghijklmn";`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("stripe-secret-key");
+  });
+
+  it("detects Stripe secret keys longer than 24 chars", () => {
+    const content = `const stripe = "sk_live_1234567890abcdefghijklmnXYZ12345";`;
     const findings = scanForSecrets(content);
     expect(findings).toHaveLength(1);
     expect(findings[0].type).toBe("stripe-secret-key");
@@ -71,6 +92,111 @@ const api_key = "abcdef1234567890abcdef1234567890";
     const findings = scanForSecrets(content);
     expect(findings.length).toBeGreaterThanOrEqual(2);
     expect(findings.some((f) => f.type === "credential-assignment")).toBe(true);
+  });
+
+  it("detects unquoted credential assignments", () => {
+    const content = `const access_token = mysecret12345678`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("credential-assignment");
+  });
+
+  it("detects unquoted credential assignments with colon separator", () => {
+    const content = `const auth_token: mysecret12345678`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("credential-assignment");
+  });
+
+  it("detects Authorization header with Bearer token", () => {
+    const content = `const authorization = "Bearer-mysecret12345678"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("credential-assignment");
+  });
+
+  // --- Codex review findings ---
+
+  it("does not flag credential-assignment with process.env references", () => {
+    const content = `const access_token = process.env.ACCESS_TOKEN`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment with config references", () => {
+    const content = `const api_key = config.OPENAI_API_KEY`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("detects Authorization: Bearer header (unquoted, space in value)", () => {
+    const content = `Authorization: Bearer opaque-token-12345678`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("authorization-header");
+  });
+
+  it("detects Authorization: Basic header", () => {
+    const content = `Authorization: Basic dXNlcjpwYXNzMTIzNDU2`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("authorization-header");
+  });
+
+  it("detects quoted Authorization header key in JSON", () => {
+    const content = `"Authorization": "Bearer opaque-token-12345678"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("authorization-header");
+  });
+
+  it("detects quoted password key in JSON", () => {
+    const content = `"password": "mysecret12345"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("credential-assignment");
+  });
+
+  it("does not flag Authorization header with process.env token", () => {
+    const content = `Authorization: Bearer process.env.TOKEN`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment in // comments", () => {
+    const content = `// password: "must be 8 chars"`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment in # comments", () => {
+    const content = `# password = "must be 8 chars"`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment in JSDoc lines", () => {
+    const content = ` * password: "must be 8 chars"`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment in SQL comments", () => {
+    const content = `-- password: "must be 8 chars"`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("does not flag credential-assignment in indented comments", () => {
+    const content = `  // password: "must be 8 chars"`;
+    expect(scanForSecrets(content)).toEqual([]);
+  });
+
+  it("still flags specific patterns in comments", () => {
+    const content = `// const key = "AKIAIOSFODNN7EXAMPLE"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("aws-access-key");
+  });
+
+  it("still flags credential-assignment in non-comment lines", () => {
+    const content = `const password = "mysecret12345"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("credential-assignment");
   });
 
   // --- Clean content ---
@@ -163,18 +289,18 @@ const token = "xyz";
   it("includes human-readable description in findings", () => {
     const content = `const key = "AKIAIOSFODNN7EXAMPLE"`;
     const findings = scanForSecrets(content);
-    expect(findings[0].description).toBe("AWS access key ID (AKIA*)");
+    expect(findings[0].description).toBe("AWS access key ID (AKIA*/ASIA*)");
   });
 
-  // --- Test file skipping ---
-  it("skips test files", () => {
+  // --- Test file scanning (no bypass via file path) ---
+  it("scans test files — no bypass via file path", () => {
     const content = `const key = "AKIAIOSFODNN7EXAMPLE"`;
-    expect(scanForSecrets(content, "src/scanner.test.ts")).toEqual([]);
+    expect(scanForSecrets(content)).toHaveLength(1);
   });
 
-  it("does not skip non-test files", () => {
+  it("scans non-test files", () => {
     const content = `const key = "AKIAIOSFODNN7EXAMPLE"`;
-    expect(scanForSecrets(content, "src/config.ts")).toHaveLength(1);
+    expect(scanForSecrets(content)).toHaveLength(1);
   });
 
   // --- .env format detection ---
@@ -195,6 +321,20 @@ const token = "xyz";
     expect(scanForSecrets(content)).toEqual([]);
   });
 
+  it("detects .env format with quoted values", () => {
+    const content = `TOKEN="mysecret12345678"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("env-file-secret");
+  });
+
+  it("detects .env format with single-quoted values", () => {
+    const content = `SECRET='mysecret12345678'`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("env-file-secret");
+  });
+
   // --- Env var name detection ---
   it("does not flag env var name references in credential assignments", () => {
     const content = `const api_key = "FIREWORKS_API_KEY"`;
@@ -213,5 +353,13 @@ const token = "xyz";
     const findings = scanForSecrets(content);
     expect(findings).toHaveLength(1);
     expect(findings[0].type).toBe("github-fine-grained-pat");
+  });
+
+  // --- OpenAI project key with hyphens (base64url body) ---
+  it("detects OpenAI project keys with hyphens", () => {
+    const content = `const key = "sk-proj-Ab12Cd34-Ef56Gh78-Ij90Kl12Mn34Op56Qr78St90Uv"`;
+    const findings = scanForSecrets(content);
+    expect(findings).toHaveLength(1);
+    expect(findings[0].type).toBe("openai-project-key");
   });
 });

@@ -15,7 +15,7 @@ export interface ToolEvent {
 }
 
 export interface PermissionDecision {
-  decision: "deny";
+  decision: "deny" | "ask";
   reason: string;
 }
 
@@ -49,13 +49,13 @@ const specificPatterns: Pattern[] = [
   },
   {
     type: "aws-access-key",
-    description: "AWS access key ID (AKIA*)",
-    regex: /\bAKIA[0-9A-Z]{16}\b/,
+    description: "AWS access key ID (AKIA*/ASIA*)",
+    regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   },
   {
     type: "github-token",
     description: "GitHub token (ghp_*/gho_*/ghu_*/ghs_*/ghr_*)",
-    regex: /\bgh[pousr]_[a-zA-Z0-9]{36}\b/,
+    regex: /\bgh[pousr]_[a-zA-Z0-9]{36,}(?![a-zA-Z0-9])/,
   },
   {
     type: "google-api-key",
@@ -70,7 +70,7 @@ const specificPatterns: Pattern[] = [
   {
     type: "stripe-secret-key",
     description: "Stripe secret key (sk_live_*)",
-    regex: /\bsk_live_[a-zA-Z0-9]{24}\b/,
+    regex: /\bsk_live_[a-zA-Z0-9]{24,}(?![a-zA-Z0-9])/,
   },
   {
     type: "huggingface-token",
@@ -91,7 +91,7 @@ const specificPatterns: Pattern[] = [
   {
     type: "openai-project-key",
     description: "OpenAI project key (sk-proj-*)",
-    regex: /\bsk-proj-[a-zA-Z0-9_]{20,}\b/,
+    regex: /\bsk-proj-[a-zA-Z0-9_-]{20,}(?![a-zA-Z0-9_-])/,
   },
   {
     type: "anthropic-api-key",
@@ -127,7 +127,13 @@ const specificPatterns: Pattern[] = [
   {
     type: "env-file-secret",
     description: "Secret in .env format (KEY=VALUE)",
-    regex: /^(?:API_?KEY|SECRET|TOKEN|PASSWORD|AWS_?ACCESS_?KEY)\s*=\s*[^"'\s]{8,}/i,
+    regex:
+      /^(?:API_?KEY|SECRET|TOKEN|PASSWORD|AWS_?ACCESS_?KEY)\s*=\s*(?:[^"'\s]{8,}|["'][^"']{8,}["'])/i,
+  },
+  {
+    type: "authorization-header",
+    description: "Authorization header with credentials (Bearer/Basic)",
+    regex: /\bAuthorization["']?\s*:\s*["']?(?:Bearer|Basic)\s+[^\s"']{8,}/i,
   },
 ];
 
@@ -137,7 +143,7 @@ const credentialAssignmentPattern: Pattern = {
   type: "credential-assignment",
   description: "Hardcoded credential assignment",
   regex:
-    /\b(?:password|passwd|pwd|secret|api_key|apikey|api-key|access_token|auth_token|private_key)\s*[:=]\s*["'][^"']{8,}["']/i,
+    /\b(?:password|passwd|pwd|secret|api_key|apikey|api-key|access_token|auth_token|private_key|authorization)["']?\s*[:=]\s*(?:["'][^"']{8,}["']|[^\s"';,]{8,})/i,
 };
 
 // Placeholder values that should not be flagged as secrets.
@@ -171,6 +177,30 @@ function looksLikeEnvVarName(value: string): boolean {
   return /^[A-Z][A-Z0-9_]*$/.test(value) && value.includes("_");
 }
 
+// Check if a value looks like a code reference (process.env.X, config.X, etc.)
+// rather than a hardcoded literal secret.
+function looksLikeCodeRef(value: string): boolean {
+  return /^(?:process\.env|os\.environ|os\.Getenv|System\.getenv|getenv\(|ENV\[|config\.|settings\.)/.test(
+    value,
+  );
+}
+
+// Extract the secret value from a match — works for both quoted and unquoted formats.
+function extractValue(matchStr: string): string | null {
+  let m = matchStr.match(/["']([^"']+)["']/);
+  if (m) return m[1];
+  m = matchStr.match(/[:=]\s*([^\s"';,]+)/);
+  if (m) return m[1];
+  return null;
+}
+
+// Check if a match's value is a false positive (placeholder, env var name, or code reference).
+function isFalsePositiveValue(matchStr: string): boolean {
+  const value = extractValue(matchStr);
+  if (!value) return false;
+  return placeholderPattern.test(value) || looksLikeEnvVarName(value) || looksLikeCodeRef(value);
+}
+
 // Check if a file path looks like a test file.
 function isTestFile(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, "/");
@@ -189,6 +219,12 @@ function isTestFile(filePath: string): boolean {
   );
 }
 
+// Check if a line starts with a comment marker (//, #, *, --, /*, <!--).
+// Used to skip credential-assignment false positives in comments and docs.
+function isCommentLine(line: string): boolean {
+  return /^\s*(?:\/\/|#|\/\*|\*|--|<!--)/.test(line);
+}
+
 const allPatterns = [...specificPatterns, credentialAssignmentPattern];
 
 // Pre-compile global regexes once at module load (matchAll requires the g flag).
@@ -198,11 +234,8 @@ const compiledPatterns = allPatterns.map((p) => ({
   globalRegex: p.regex.global ? p.regex : new RegExp(p.regex.source, `${p.regex.flags}g`),
 }));
 
-export function scanForSecrets(content: string, filePath?: string): SecretFinding[] {
+export function scanForSecrets(content: string): SecretFinding[] {
   if (!content) return [];
-
-  // Skip test files — secrets in tests are usually fake/test values.
-  if (filePath && isTestFile(filePath)) return [];
 
   const lines = content.split("\n");
   const findings: SecretFinding[] = [];
@@ -211,6 +244,11 @@ export function scanForSecrets(content: string, filePath?: string): SecretFindin
     const line = lines[i];
     const lineFindings: SecretFinding[] = [];
 
+    // P3-6: Compute header key once per line, not per match.
+    const headerKey = extractHeaderKey(line);
+    // P3-3: Skip credential-assignment in comment lines.
+    const isComment = isCommentLine(line);
+
     for (const pattern of compiledPatterns) {
       const matches = line.matchAll(pattern.globalRegex);
 
@@ -218,22 +256,22 @@ export function scanForSecrets(content: string, filePath?: string): SecretFindin
         if (placeholderPattern.test(match[0])) continue;
 
         if (pattern.type === "credential-assignment") {
+          if (isComment) continue;
           // HTTP header allowlist — skip if line is a safe HTTP header.
-          const headerKey = extractHeaderKey(line);
           if (headerKey && SAFE_HEADER_KEYS.has(headerKey)) continue;
-
-          const valueMatch = match[0].match(/["']([^"']+)["']/);
-          if (valueMatch) {
-            if (placeholderPattern.test(valueMatch[1])) continue;
-            if (looksLikeEnvVarName(valueMatch[1])) continue;
-          }
+          if (isFalsePositiveValue(match[0])) continue;
         }
 
         if (pattern.type === "env-file-secret") {
-          const valueMatch = match[0].match(/=\s*(\S+)/);
-          if (valueMatch) {
-            if (placeholderPattern.test(valueMatch[1])) continue;
-            if (looksLikeEnvVarName(valueMatch[1])) continue;
+          if (isFalsePositiveValue(match[0])) continue;
+        }
+
+        if (pattern.type === "authorization-header") {
+          // Extract the token after Bearer/Basic and check for false positives.
+          const tokenMatch = match[0].match(/(?:Bearer|Basic)\s+([^\s"']+)/);
+          if (tokenMatch) {
+            if (looksLikeCodeRef(tokenMatch[1])) continue;
+            if (placeholderPattern.test(tokenMatch[1])) continue;
           }
         }
 
@@ -257,34 +295,59 @@ export function scanForSecrets(content: string, filePath?: string): SecretFindin
 // --- Mod activation ---
 
 export default function activate(letta: LettaModApi): (() => void) | undefined {
-  if (!letta.capabilities?.permissions) return;
+  if (!letta.capabilities?.permissions || !letta.permissions) return;
 
   return letta.permissions.register({
     id: "secrets-scanning",
     description:
       "Blocks writes containing detected secrets (API keys, tokens, private keys, credential assignments).",
     check(event: ToolEvent) {
-      if (event.toolName !== "Write" && event.toolName !== "Edit") return undefined;
+      if (event.toolName !== "Write" && event.toolName !== "Edit" && event.toolName !== "MultiEdit")
+        return undefined;
 
-      let content: string | undefined;
+      // Collect all content strings to scan from the tool call.
+      const contents: string[] = [];
 
       if (event.toolName === "Write") {
-        content = event.args?.content;
+        const raw = event.args?.content;
+        if (typeof raw === "string") contents.push(raw);
       } else if (event.toolName === "Edit") {
-        content = event.args?.new_string;
+        const raw = event.args?.new_string;
+        if (typeof raw === "string") contents.push(raw);
+      } else if (event.toolName === "MultiEdit") {
+        const edits = event.args?.edits;
+        if (Array.isArray(edits)) {
+          for (const edit of edits) {
+            if (typeof edit === "object" && edit !== null) {
+              const raw = (edit as Record<string, unknown>).new_string;
+              if (typeof raw === "string") contents.push(raw);
+            }
+          }
+        }
       }
 
-      if (typeof content !== "string") return undefined;
+      if (contents.length === 0) return undefined;
 
-      const filePath = event.args?.file_path;
-      const findings = scanForSecrets(content, filePath);
+      const rawPath = event.args?.file_path;
+      const filePath = typeof rawPath === "string" ? rawPath : undefined;
+
+      let findings: SecretFinding[];
+      try {
+        findings = contents.flatMap((c) => scanForSecrets(c));
+      } catch {
+        return {
+          decision: "deny" as const,
+          reason: "Secret scanner encountered an error; blocking write as a precaution.",
+        };
+      }
       if (findings.length === 0) return undefined;
 
       const location = filePath ? ` in ${filePath}` : "";
       const details = findings.map((f) => `L${f.line}: ${f.description}`).join(", ");
+      const isTest = filePath ? isTestFile(filePath) : false;
 
       return {
-        decision: "deny" as const,
+        decision: isTest ? ("ask" as const) : ("deny" as const),
         reason: `Potential secrets${location}: ${details}. Remove or replace with environment variable references before writing.`,
       };
     },

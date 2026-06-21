@@ -16,17 +16,17 @@ function chars(set: string[], min: number, max: number) {
 }
 
 const awsKeyGen = chars(UPPER_ALNUM, 16, 16).map((s) => `AKIA${s}`);
-const githubTokenGen = chars(ALNUM, 36, 36).map((s) => `ghp_${s}`);
+const githubTokenGen = chars(ALNUM, 36, 59).map((s) => `ghp_${s}`);
 const googleApiKeyGen = chars(GOOGLE_CHARS, 35, 35).map((s) => `AIza${s}`);
 const slackTokenGen = chars(ALNUM, 10, 20).map((s) => `xoxb-${s}`);
-const stripeKeyGen = chars(ALNUM, 24, 24).map((s) => `sk_live_${s}`);
+const stripeKeyGen = chars(ALNUM, 24, 40).map((s) => `sk_live_${s}`);
 const hfTokenGen = chars(ALNUM, 30, 40).map((s) => `hf_${s}`);
 const pemKeyGen = fc.constant("-----BEGIN RSA PRIVATE KEY-----");
-const credentialAssignGen = chars(ALNUM, 8, 20).map((s) => `password = "${s}"`);
+const credentialAssignGen = chars(ALNUM, 8, 20).map((s) => `access_token = "${s}"`);
 const lettaAccessGen = chars(HEX, 64, 64).map((s) => `at-let-${s}`);
 const lettaRefreshGen = chars(HEX, 64, 64).map((s) => `rt-let-${s}`);
 const openaiKeyGen = chars(ALNUM, 48, 48).map((s) => `sk-${s}`);
-const openaiProjKeyGen = chars(ALNUM, 20, 40).map((s) => `sk-proj-${s}`);
+const openaiProjKeyGen = chars(GOOGLE_CHARS, 20, 40).map((s) => `sk-proj-${s}`);
 const anthropicKeyGen = chars(GOOGLE_CHARS, 50, 80).map((s) => `sk-ant-${s}`);
 const gitlabTokenGen = chars(GOOGLE_CHARS, 20, 20).map((s) => `glpat-${s}`);
 const jwtGen = fc
@@ -212,23 +212,12 @@ describe("scanForSecrets — property-based", () => {
     );
   });
 
-  // Test file skipping: any content with secrets is skipped for test file paths
-  it("skips test files regardless of content", () => {
-    const testPathGen = fc.constantFrom(
-      "src/file.test.ts",
-      "src/file.spec.ts",
-      "__tests__/file.ts",
-      "test/file.ts",
-      "tests/file.ts",
-      "test-utils/helpers.ts",
-      "test-config.ts",
-      "src/data.fixture.ts",
-      "src/api.mock.ts",
-    );
+  // Test file scanning: secrets are detected regardless of file path (no bypass)
+  it("scans content regardless of file path — no bypass", () => {
     fc.assert(
-      fc.property(awsKeyGen, testPathGen, (secret, filePath) => {
+      fc.property(awsKeyGen, (secret) => {
         const content = `const x = "${secret}"`;
-        return scanForSecrets(content, filePath).length === 0;
+        return scanForSecrets(content).length > 0;
       }),
     );
   });
