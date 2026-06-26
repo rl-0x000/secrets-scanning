@@ -35,10 +35,40 @@ export interface PermissionOverlay {
 export interface LettaModApi {
   capabilities?: {
     permissions?: boolean;
+    ui?: { panels?: boolean };
   };
   permissions?: {
     register(overlay: PermissionOverlay): () => void;
   };
+  ui?: {
+    openPanel?(panel: PanelConfig): PanelHandle;
+  };
+}
+
+// --- Panel API types (0.27.17+) ---
+
+export interface ChalkLike {
+  yellow: (text: string) => string;
+  red: (text: string) => string;
+  bold: (text: string) => string;
+  dim: (text: string) => string;
+}
+
+export interface PanelContext {
+  row: number;
+  columns: number;
+  chalk: ChalkLike;
+}
+
+export interface PanelHandle {
+  close(): void;
+  update(options?: { order?: number }): void;
+}
+
+export interface PanelConfig {
+  id: string;
+  order?: number;
+  render(ctx: PanelContext): string;
 }
 
 interface Pattern {
@@ -276,6 +306,33 @@ function pendingApprovalReason(reason: string): string {
   return `${reason} Test fixture secret was not approved in the approval phase.`;
 }
 
+// --- Panel state (0.27.17+) ---
+// When non-null, the panel renders this warning in the TUI status bar.
+let panelWarning: string | null = null;
+let panelHandle: PanelHandle | null = null;
+let warningTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+const PANEL_WARNING_TTL_MS = 30_000;
+
+function setPanelWarning(warning: string): void {
+  panelWarning = warning;
+  panelHandle?.update();
+  if (warningTimeoutId) clearTimeout(warningTimeoutId);
+  warningTimeoutId = setTimeout(() => {
+    panelWarning = null;
+    panelHandle?.update();
+    warningTimeoutId = null;
+  }, PANEL_WARNING_TTL_MS);
+}
+
+function clearPanelWarning(): void {
+  if (warningTimeoutId) {
+    clearTimeout(warningTimeoutId);
+    warningTimeoutId = null;
+  }
+  panelWarning = null;
+}
+
 const allPatterns = [...specificPatterns, credentialAssignmentPattern];
 
 // Pre-compile global regexes once at module load (matchAll requires the g flag).
@@ -348,11 +405,28 @@ export function scanForSecrets(content: string): SecretFinding[] {
 export default function activate(letta: LettaModApi): (() => void) | undefined {
   if (!letta.capabilities?.permissions || !letta.permissions) return;
 
-  return letta.permissions.register({
+  // Register a TUI panel for secret warnings (0.27.17+).
+  // Feature-detect: on older versions without openPanel, the mod works
+  // exactly as before — just without the visual warning in the status bar.
+  if (letta.capabilities?.ui?.panels && typeof letta.ui?.openPanel === "function") {
+    panelHandle = letta.ui.openPanel({
+      id: "secrets-scanner",
+      order: 1,
+      render: (ctx: PanelContext): string => {
+        if (!panelWarning) return "";
+        return ctx.chalk.yellow(panelWarning);
+      },
+    });
+  }
+
+  const unregister = letta.permissions.register({
     id: "secrets-scanning",
     description:
       "Blocks writes containing detected secrets (API keys, tokens, private keys, credential assignments).",
     check(event: ToolEvent) {
+      // Clear any previous panel warning from a prior tool call.
+      clearPanelWarning();
+
       if (event.toolName !== "Write" && event.toolName !== "Edit" && event.toolName !== "MultiEdit")
         return undefined;
 
@@ -428,6 +502,8 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
         const pending = key ? pendingTestFileApprovals.get(key) : undefined;
         if (key && pending?.signature === signature && pending.expiresAt > Date.now()) {
           pendingTestFileApprovals.delete(key);
+          // Show panel warning only when the write is actually allowed.
+          setPanelWarning(`\u26A0 Secrets${location}: ${details}`);
           return {
             decision: "allow" as const,
             reason: "Approved test fixture secret from approval phase.",
@@ -446,4 +522,11 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
       };
     },
   });
+
+  return () => {
+    unregister();
+    clearPanelWarning();
+    panelHandle?.close();
+    panelHandle = null;
+  };
 }

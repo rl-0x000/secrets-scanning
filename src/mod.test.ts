@@ -1,5 +1,13 @@
-import { describe, expect, it } from "vitest";
-import activate, { type LettaModApi, type PermissionOverlay, type ToolEvent } from "./mod.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import activate, {
+  type ChalkLike,
+  type LettaModApi,
+  type PanelConfig,
+  type PanelContext,
+  type PanelHandle,
+  type PermissionOverlay,
+  type ToolEvent,
+} from "./mod.js";
 
 // Test double for the letta object — captures the registered permission overlay.
 function createTestLetta() {
@@ -20,6 +28,59 @@ function createTestLetta() {
   return {
     letta,
     getOverlay: () => registeredOverlay,
+  };
+}
+
+// Test double that also captures the panel registration (0.27.17+).
+function createTestLettaWithPanel() {
+  let registeredOverlay: PermissionOverlay | null = null;
+  let registeredPanel: PanelConfig | null = null;
+  let panelClosed = false;
+  let panelUpdateCount = 0;
+
+  const fakeChalk: ChalkLike = {
+    yellow: (t: string) => t,
+    red: (t: string) => t,
+    bold: (t: string) => t,
+    dim: (t: string) => t,
+  };
+
+  const panelCtx: PanelContext = { row: 0, columns: 80, chalk: fakeChalk };
+
+  const letta: LettaModApi = {
+    capabilities: { permissions: true, ui: { panels: true } },
+    permissions: {
+      register(overlay: PermissionOverlay) {
+        registeredOverlay = overlay;
+        return () => {
+          registeredOverlay = null;
+        };
+      },
+    },
+    ui: {
+      openPanel(panel: PanelConfig): PanelHandle {
+        registeredPanel = panel;
+        panelClosed = false;
+        panelUpdateCount = 0;
+        return {
+          close() {
+            panelClosed = true;
+          },
+          update() {
+            panelUpdateCount++;
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    letta,
+    getOverlay: () => registeredOverlay,
+    getPanel: () => registeredPanel,
+    isPanelClosed: () => panelClosed,
+    getPanelUpdateCount: () => panelUpdateCount,
+    getPanelCtx: () => panelCtx,
   };
 }
 
@@ -439,5 +500,188 @@ describe("secrets-scanning mod", () => {
     expect(
       overlay.check(makeEvent("MultiEdit", args, { ...correlation, phase: "execution" }))?.decision,
     ).toBe("allow");
+  });
+});
+
+describe("panel integration", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("registers a panel when ui.openPanel is available", () => {
+    const { letta, getPanel } = createTestLettaWithPanel();
+    activate(letta);
+    expect(getPanel()).not.toBeNull();
+    expect(getPanel()?.id).toBe("secrets-scanner");
+    expect(getPanel()?.order).toBe(1);
+  });
+
+  it("does not register a panel when ui.openPanel is absent (backwards compat)", () => {
+    const { letta } = createTestLetta();
+    activate(letta);
+    // No crash — mod works exactly as before without panel.
+    expect(letta.ui).toBeUndefined();
+  });
+
+  it("panel render returns empty string when no secrets detected", () => {
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    // Clean write — no secrets, no warning.
+    overlay.check(makeEvent("Write", { file_path: "/src/clean.ts", content: "const x = 1;" }));
+    expect(panel.render(getPanelCtx())).toBe("");
+  });
+
+  it("panel does NOT show warning for denied non-test writes", () => {
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    const result = overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      }),
+    );
+    expect(result?.decision).toBe("deny");
+    // Panel should NOT show a warning — the write was blocked.
+    expect(panel.render(getPanelCtx())).toBe("");
+  });
+
+  it("panel does NOT show warning during approval phase for test files", () => {
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    const result = overlay.check(
+      makeEvent(
+        "Write",
+        {
+          file_path: "/src/scanner.test.ts",
+          content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+        },
+        { phase: "approval" },
+      ),
+    );
+    expect(result?.decision).toBe("alwaysAsk");
+    // Panel should NOT show a warning — write not yet approved.
+    expect(panel.render(getPanelCtx())).toBe("");
+  });
+
+  it("panel shows warning only after approved test file write", () => {
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-panel-approved-test",
+    };
+
+    // Approval phase — no panel warning.
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    expect(panel.render(getPanelCtx())).toBe("");
+
+    // Execution phase — approved, panel warning shown.
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+    const rendered = panel.render(getPanelCtx());
+    expect(rendered).toContain("Secrets");
+    expect(rendered).toContain("AWS access key ID");
+    expect(rendered).toContain("/src/scanner.test.ts");
+  });
+
+  it("panel warning is cleared after TTL", () => {
+    vi.useFakeTimers();
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-panel-ttl",
+    };
+
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+    expect(panel.render(getPanelCtx())).not.toBe("");
+
+    vi.advanceTimersByTime(31_000);
+    expect(panel.render(getPanelCtx())).toBe("");
+  });
+
+  it("panel warning is cleared on next check call", () => {
+    const { letta, getOverlay, getPanel, getPanelCtx } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+    const panel = getPanel();
+    if (!panel) throw new Error("panel not registered");
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-panel-clear",
+    };
+
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+    expect(panel.render(getPanelCtx())).not.toBe("");
+
+    // Next tool call (clean write) clears the warning.
+    overlay.check(makeEvent("Write", { file_path: "/src/clean.ts", content: "const x = 1;" }));
+    expect(panel.render(getPanelCtx())).toBe("");
+  });
+
+  it("cleanup closes the panel", () => {
+    const { letta, isPanelClosed } = createTestLettaWithPanel();
+    const disposer = activate(letta);
+    expect(isPanelClosed()).toBe(false);
+    disposer?.();
+    expect(isPanelClosed()).toBe(true);
+  });
+
+  it("panel triggers update when warning is set on approved write", () => {
+    const { letta, getOverlay, getPanelUpdateCount } = createTestLettaWithPanel();
+    activate(letta);
+    const overlay = getOverlay();
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-panel-update",
+    };
+
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    const before = getPanelUpdateCount();
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+    expect(getPanelUpdateCount()).toBeGreaterThan(before);
   });
 });
