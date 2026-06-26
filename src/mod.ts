@@ -32,14 +32,51 @@ export interface PermissionOverlay {
   check(event: ToolEvent): PermissionDecision | undefined;
 }
 
+// --- Event API types (0.27.17+) ---
+
+export interface ToolEndEvent {
+  agentId?: string | null;
+  conversationId?: string | null;
+  toolCallId?: string | null;
+  toolName: string;
+  status: "success" | "error";
+  output: string;
+}
+
+export interface ToolEndResult {
+  result: {
+    status: "success" | "error";
+    output: string;
+  };
+}
+
+export interface ModEventContext {
+  agent?: { id: string };
+  sessionId?: string;
+  cwd?: string;
+  signal?: AbortSignal;
+}
+
+export type ToolEndHandler = (
+  event: ToolEndEvent,
+  context: ModEventContext,
+) => ToolEndResult | undefined;
+
+export interface ModEvents {
+  on(name: "tool_end", handler: ToolEndHandler): () => void;
+  off(name: string, handler: (...args: unknown[]) => unknown): void;
+}
+
 export interface LettaModApi {
   capabilities?: {
     permissions?: boolean;
+    events?: { tools?: boolean };
     ui?: { panels?: boolean };
   };
   permissions?: {
     register(overlay: PermissionOverlay): () => void;
   };
+  events?: ModEvents;
   ui?: {
     openPanel?(panel: PanelConfig): PanelHandle;
   };
@@ -333,6 +370,90 @@ function clearPanelWarning(): void {
   panelWarning = null;
 }
 
+// --- tool_end state ---
+// Populated by check() when secrets are detected, consumed by the tool_end
+// event handler to append remediation advice to the tool result.
+let lastScanFindings: SecretFinding[] = [];
+let lastScanFilePath: string | undefined;
+
+// Maps secret pattern type to specific remediation advice for the model.
+const REMEDIATION_ADVICE: Record<string, string> = {
+  "private-key":
+    "Load the private key from a file path stored in an environment variable (e.g., process.env.SSH_PRIVATE_KEY_PATH) or a secrets manager.",
+  "aws-access-key":
+    "Use process.env.AWS_ACCESS_KEY_ID and process.env.AWS_SECRET_ACCESS_KEY. Load credentials from ~/.aws/credentials or IAM roles.",
+  "github-token": "Use process.env.GITHUB_TOKEN or process.env.GH_TOKEN instead.",
+  "google-api-key": "Use process.env.GOOGLE_API_KEY instead.",
+  "slack-token": "Use process.env.SLACK_TOKEN instead.",
+  "stripe-secret-key": "Use process.env.STRIPE_SECRET_KEY instead.",
+  "huggingface-token": "Use process.env.HUGGINGFACE_TOKEN instead.",
+  "letta-access-token": "Use process.env.LETTA_ACCESS_TOKEN instead.",
+  "letta-refresh-token": "Use process.env.LETTA_REFRESH_TOKEN instead.",
+  "openai-api-key": "Use process.env.OPENAI_API_KEY instead.",
+  "openai-project-key": "Use process.env.OPENAI_API_KEY instead.",
+  "anthropic-api-key": "Use process.env.ANTHROPIC_API_KEY instead.",
+  "gitlab-token": "Use process.env.GITLAB_TOKEN instead.",
+  jwt: "Generate JWTs at runtime using a signing key loaded from an environment variable. Never hardcode JWTs.",
+  "connection-string":
+    "Use an environment variable for the connection string (e.g., process.env.DATABASE_URL) with credentials redacted.",
+  "netlify-token": "Use process.env.NETLIFY_TOKEN instead.",
+  "github-fine-grained-pat": "Use process.env.GITHUB_TOKEN instead.",
+  "env-file-secret":
+    "Load secrets from environment variables or a .env file (not committed to git).",
+  "authorization-header":
+    "Load the token from an environment variable (e.g., process.env.AUTH_TOKEN) instead of hardcoding.",
+  "credential-assignment": "Use process.env.<VARIABLE_NAME> instead of hardcoding the value.",
+};
+
+function generateRemediation(findings: SecretFinding[]): string {
+  const tips = findings.map((f) => {
+    const advice = REMEDIATION_ADVICE[f.type];
+    if (advice) return `  - ${f.description}: ${advice}`;
+    return `  - ${f.description}: Use an environment variable reference instead of hardcoding.`;
+  });
+  return `Suggested fix:\n${tips.join("\n")}`;
+}
+
+function handleToolEnd(event: ToolEndEvent): ToolEndResult | undefined {
+  if (event.toolName !== "Write" && event.toolName !== "Edit" && event.toolName !== "MultiEdit") {
+    return undefined;
+  }
+
+  // Case 1: Write was denied due to secrets — append remediation advice.
+  // This is a fallback for edge cases where the tool_end event fires for
+  // denied writes (e.g., execution-phase denials). In the normal denial
+  // flow, the remediation advice is already included in the denial reason.
+  if (
+    event.status === "error" &&
+    event.output.includes("Potential secrets") &&
+    !event.output.includes("Suggested fix:")
+  ) {
+    if (lastScanFindings.length > 0) {
+      const remediation = generateRemediation(lastScanFindings);
+      return {
+        result: {
+          status: "error",
+          output: `${event.output}\n\n${remediation}`,
+        },
+      };
+    }
+  }
+
+  // Case 2: Write succeeded (approved test file) — append a warning.
+  if (event.status === "success" && lastScanFindings.length > 0) {
+    const details = lastScanFindings.map((f) => `L${f.line}: ${f.description}`).join(", ");
+    const location = lastScanFilePath ? ` in ${lastScanFilePath}` : "";
+    return {
+      result: {
+        status: "success",
+        output: `${event.output}\n\nWarning: This file contains hardcoded secrets${location}: ${details}. Ensure this file is in .gitignore and not committed.`,
+      },
+    };
+  }
+
+  return undefined;
+}
+
 const allPatterns = [...specificPatterns, credentialAssignmentPattern];
 
 // Pre-compile global regexes once at module load (matchAll requires the g flag).
@@ -419,13 +540,23 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
     });
   }
 
+  // Register tool_end event handler for remediation advice (0.27.17+).
+  // Feature-detect: on older versions without events.tools, the mod works
+  // exactly as before — just without remediation advice in the tool result.
+  let unregisterToolEnd: (() => void) | undefined;
+  if (letta.capabilities?.events?.tools && letta.events) {
+    unregisterToolEnd = letta.events.on("tool_end", handleToolEnd);
+  }
+
   const unregister = letta.permissions.register({
     id: "secrets-scanning",
     description:
       "Blocks writes containing detected secrets (API keys, tokens, private keys, credential assignments).",
     check(event: ToolEvent) {
-      // Clear any previous panel warning from a prior tool call.
+      // Clear any previous panel warning and scan state from a prior tool call.
       clearPanelWarning();
+      lastScanFindings = [];
+      lastScanFilePath = undefined;
 
       if (event.toolName !== "Write" && event.toolName !== "Edit" && event.toolName !== "MultiEdit")
         return undefined;
@@ -467,10 +598,15 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
       }
       if (findings.length === 0) return undefined;
 
+      // Store findings for the tool_end event handler.
+      lastScanFindings = findings;
+      lastScanFilePath = filePath;
+
       const location = filePath ? ` in ${filePath}` : "";
       const details = findings.map((f) => `L${f.line}: ${f.description}`).join(", ");
       const isTest = filePath ? isTestFile(filePath) : false;
-      const reason = `Potential secrets${location}: ${details}. Remove or replace with environment variable references before writing.`;
+      const remediation = generateRemediation(findings);
+      const reason = `Potential secrets${location}: ${details}. Remove or replace with environment variable references before writing.\n\n${remediation}`;
 
       if (!isTest) {
         return {
@@ -525,8 +661,11 @@ export default function activate(letta: LettaModApi): (() => void) | undefined {
 
   return () => {
     unregister();
+    unregisterToolEnd?.();
     clearPanelWarning();
     panelHandle?.close();
     panelHandle = null;
+    lastScanFindings = [];
+    lastScanFilePath = undefined;
   };
 }

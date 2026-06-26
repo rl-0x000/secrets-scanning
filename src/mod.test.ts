@@ -2,10 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import activate, {
   type ChalkLike,
   type LettaModApi,
+  type ModEventContext,
   type PanelConfig,
   type PanelContext,
   type PanelHandle,
   type PermissionOverlay,
+  type ToolEndEvent,
+  type ToolEndHandler,
+  type ToolEndResult,
   type ToolEvent,
 } from "./mod.js";
 
@@ -81,6 +85,77 @@ function createTestLettaWithPanel() {
     isPanelClosed: () => panelClosed,
     getPanelUpdateCount: () => panelUpdateCount,
     getPanelCtx: () => panelCtx,
+  };
+}
+
+// Test double that also captures the tool_end event handler (0.27.17+).
+function createTestLettaWithEvents() {
+  let registeredOverlay: PermissionOverlay | null = null;
+  let registeredPanel: PanelConfig | null = null;
+  let panelClosed = false;
+  let panelUpdateCount = 0;
+  let toolEndHandler: ToolEndHandler | null = null;
+  let toolEndUnregistered = false;
+
+  const fakeChalk: ChalkLike = {
+    yellow: (t: string) => t,
+    red: (t: string) => t,
+    bold: (t: string) => t,
+    dim: (t: string) => t,
+  };
+
+  const panelCtx: PanelContext = { row: 0, columns: 80, chalk: fakeChalk };
+
+  const letta: LettaModApi = {
+    capabilities: { permissions: true, events: { tools: true }, ui: { panels: true } },
+    permissions: {
+      register(overlay: PermissionOverlay) {
+        registeredOverlay = overlay;
+        return () => {
+          registeredOverlay = null;
+        };
+      },
+    },
+    events: {
+      on(name: string, handler: ToolEndHandler): () => void {
+        if (name === "tool_end") {
+          toolEndHandler = handler;
+          toolEndUnregistered = false;
+          return () => {
+            toolEndUnregistered = true;
+            toolEndHandler = null;
+          };
+        }
+        return () => {};
+      },
+      off() {},
+    },
+    ui: {
+      openPanel(panel: PanelConfig): PanelHandle {
+        registeredPanel = panel;
+        panelClosed = false;
+        panelUpdateCount = 0;
+        return {
+          close() {
+            panelClosed = true;
+          },
+          update() {
+            panelUpdateCount++;
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    letta,
+    getOverlay: () => registeredOverlay,
+    getPanel: () => registeredPanel,
+    isPanelClosed: () => panelClosed,
+    getPanelUpdateCount: () => panelUpdateCount,
+    getPanelCtx: () => panelCtx,
+    getToolEndHandler: () => toolEndHandler,
+    isToolEndUnregistered: () => toolEndUnregistered,
   };
 }
 
@@ -683,5 +758,233 @@ describe("panel integration", () => {
     const before = getPanelUpdateCount();
     overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
     expect(getPanelUpdateCount()).toBeGreaterThan(before);
+  });
+});
+
+describe("tool_end event handler", () => {
+  const fakeEventContext: ModEventContext = {};
+
+  function makeToolEndEvent(
+    toolName: string,
+    status: "success" | "error",
+    output: string,
+  ): ToolEndEvent {
+    return {
+      agentId: null,
+      conversationId: "conversation-1",
+      toolCallId: `tool-end-${eventCounter++}`,
+      toolName,
+      status,
+      output,
+    };
+  }
+
+  it("registers a tool_end handler when events.tools capability is available", () => {
+    const { letta, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    expect(getToolEndHandler()).not.toBeNull();
+  });
+
+  it("does not register a tool_end handler when events capability is absent", () => {
+    const { letta } = createTestLetta();
+    activate(letta);
+    // No crash — mod works without events.
+  });
+
+  it("denial reason includes remediation advice for denied writes", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    // Trigger a denial by checking a write with secrets.
+    const checkResult = overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      }),
+    );
+    expect(checkResult?.decision).toBe("deny");
+    // The denial reason now includes remediation advice directly.
+    expect(checkResult?.reason).toContain("Suggested fix:");
+    expect(checkResult?.reason).toContain("AWS_ACCESS_KEY_ID");
+    expect(checkResult?.reason).toContain("~/.aws/credentials");
+
+    // The tool_end handler should NOT double-append since the reason
+    // already contains "Suggested fix:".
+    const event = makeToolEndEvent("Write", "error", checkResult?.reason ?? "");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
+  });
+
+  it("denial reason includes remediation advice for GitHub token", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    const checkResult = overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"`,
+      }),
+    );
+    expect(checkResult?.decision).toBe("deny");
+    expect(checkResult?.reason).toContain("Suggested fix:");
+    expect(checkResult?.reason).toContain("GITHUB_TOKEN");
+
+    // The tool_end handler should NOT double-append.
+    const event = makeToolEndEvent("Write", "error", checkResult?.reason ?? "");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
+  });
+
+  it("appends remediation advice when output lacks it (edge case)", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    // Trigger a denial (sets lastScanFindings).
+    overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      }),
+    );
+
+    // Simulate a tool_end event with an error that mentions "Potential secrets"
+    // but does NOT already contain "Suggested fix:" (e.g., execution-phase denial).
+    const event = makeToolEndEvent(
+      "Write",
+      "error",
+      "Error: Tool execution denied by secrets-scanning. Potential secrets in /src/config.ts: L1: AWS access key ID.",
+    );
+    const result = handler(event, fakeEventContext) as ToolEndResult | undefined;
+
+    expect(result).toBeDefined();
+    expect(result?.result.status).toBe("error");
+    expect(result?.result.output).toContain("Suggested fix:");
+    expect(result?.result.output).toContain("AWS_ACCESS_KEY_ID");
+  });
+
+  it("appends warning to approved test file write with secrets", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    const args = {
+      file_path: "/src/scanner.test.ts",
+      content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+    };
+    const correlation = {
+      agentId: "agent-1",
+      conversationId: "conversation-1",
+      toolCallId: "tool-call-test-approval-end",
+    };
+
+    // Approval phase
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "approval" }));
+    // Execution phase — approved
+    overlay.check(makeEvent("Write", args, { ...correlation, phase: "execution" }));
+
+    // Simulate successful tool_end after approved write.
+    const event = makeToolEndEvent("Write", "success", "File written successfully.");
+    const result = handler(event, fakeEventContext) as ToolEndResult | undefined;
+
+    expect(result).toBeDefined();
+    expect(result?.result.status).toBe("success");
+    expect(result?.result.output).toContain("Warning:");
+    expect(result?.result.output).toContain("hardcoded secrets");
+    expect(result?.result.output).toContain("/src/scanner.test.ts");
+    expect(result?.result.output).toContain(".gitignore");
+  });
+
+  it("returns undefined for non-write tools", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    // Check a non-write tool (should not set lastScanFindings).
+    overlay.check(makeEvent("Bash", { command: "ls" }));
+
+    const event = makeToolEndEvent("Bash", "success", "file1.txt\nfile2.txt");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
+  });
+
+  it("returns undefined for clean writes", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    overlay.check(makeEvent("Write", { file_path: "/src/clean.ts", content: "const x = 1;" }));
+
+    const event = makeToolEndEvent("Write", "success", "File written successfully.");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
+  });
+
+  it("returns undefined for error output without 'Potential secrets'", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    // Trigger a denial (sets lastScanFindings).
+    overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"`,
+      }),
+    );
+
+    // But the tool_end event has a different error message.
+    const event = makeToolEndEvent("Write", "error", "Permission denied by user");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
+  });
+
+  it("cleanup unregisters the tool_end handler", () => {
+    const { letta, isToolEndUnregistered } = createTestLettaWithEvents();
+    const disposer = activate(letta);
+    expect(isToolEndUnregistered()).toBe(false);
+    disposer?.();
+    expect(isToolEndUnregistered()).toBe(true);
+  });
+
+  it("handles multiple secret types in denial reason", () => {
+    const { letta, getOverlay, getToolEndHandler } = createTestLettaWithEvents();
+    activate(letta);
+    const overlay = getOverlay();
+    const handler = getToolEndHandler();
+    if (!handler) throw new Error("tool_end handler not registered");
+
+    const checkResult = overlay.check(
+      makeEvent("Write", {
+        file_path: "/src/config.ts",
+        content: `const key = "AKIAIOSFODNN7EXAMPLE"\nconst token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"`,
+      }),
+    );
+    expect(checkResult?.decision).toBe("deny");
+    // Both secret types should have remediation advice in the denial reason.
+    expect(checkResult?.reason).toContain("Suggested fix:");
+    expect(checkResult?.reason).toContain("AWS_ACCESS_KEY_ID");
+    expect(checkResult?.reason).toContain("GITHUB_TOKEN");
+
+    // The tool_end handler should NOT double-append.
+    const event = makeToolEndEvent("Write", "error", checkResult?.reason ?? "");
+    const result = handler(event, fakeEventContext);
+    expect(result).toBeUndefined();
   });
 });
